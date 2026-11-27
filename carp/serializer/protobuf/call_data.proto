@@ -18,4 +18,5 @@ message CallResponse {
     string service_name = 3;
     PythonValue value = 4;
     string exception = 5;
+    string error = 6;
 };

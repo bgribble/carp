@@ -1,3 +1,5 @@
+import json
+
 from carp.serializer import Serializable, Serializer
 from carp.serializer.protobuf.compiled_python.envelope_pb2 import Envelope
 from carp.serializer.protobuf.compiled_python.pytypes_pb2 import (
@@ -96,6 +98,15 @@ class ProtobufSerializer(Serializer):
                 val_pb = PythonValue()
                 val_pb._serialized = value.serialize()
                 setattr(obj_pb, key, val_pb)
+            elif (
+                isinstance(value, Exception)
+                and hasattr(value, "to_dict")
+                and hasattr(value, "code")
+            ):
+                # Duck-typed match for RpcError without importing
+                # carp.host.rpc_errors (which would create a circular
+                # import through carp.host → carp.service → carp.serializer).
+                setattr(obj_pb, key, json.dumps(value.to_dict()))
             elif isinstance(value, SCALAR_TYPES):
                 setattr(obj_pb, key, value)
             elif isinstance(value, dict):

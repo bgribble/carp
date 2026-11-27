@@ -2,7 +2,12 @@ import asyncio
 import tempfile
 from carp.channel import UnixSocketChannel
 from carp.service import ApiFunction
-from carp.host import Host, RemoteExecutionError
+from carp.host import Host
+from carp.host.rpc_errors import (
+    RemoteServiceError,
+    CallTimeoutError,
+    ConnectionClosedError,
+)
 
 from unittest import IsolatedAsyncioTestCase
 
@@ -110,5 +115,53 @@ class TestHostCall(IsolatedAsyncioTestCase):
         await self.server_host.export(svc_func)
         client_svc = await self.client_host.require(svc_func)
 
-        with self.assertRaises(RemoteExecutionError):
+        with self.assertRaises(RemoteServiceError) as ctx:
             await client_svc()
+        self.assertEqual(ctx.exception.code, "remote_service_error")
+        self.assertEqual(ctx.exception.message, "ValueError")
+
+    async def test_call_timeout(self):
+        """
+        A call that never gets a response times out.
+        """
+        async def svc_func():
+            # Never returns / never sends a response
+            await asyncio.Event().wait()
+
+        await self.server_host.export(svc_func)
+        client_svc = await self.client_host.require(svc_func)
+
+        with self.assertRaises(CallTimeoutError) as ctx:
+            await client_svc(timeout=0.1)
+        self.assertEqual(ctx.exception.code, "call_timeout")
+
+    async def test_connection_closed_fails_pending_calls(self):
+        """
+        When a channel disconnects, in-flight calls fail fast
+        instead of waiting forever.
+        """
+        async def svc_func():
+            # Never responds
+            await asyncio.Event().wait()
+
+        await self.server_host.export(svc_func)
+        client_svc = await self.client_host.require(svc_func)
+
+        # Start a call that will hang
+        call_task = asyncio.create_task(client_svc(timeout=None))
+
+        # Let it get registered as pending
+        await asyncio.sleep(0.1)
+
+        # Close the server's connected channel to the client, which
+        # causes the client's read to get EOF and detect the disconnect.
+        server_to_client = self.server_host.hosts_remote.get(self.client_host.id)
+        if server_to_client is not None:
+            await server_to_client.close()
+
+        # Give the disconnect handler time to run
+        await asyncio.sleep(0.2)
+
+        # The call should fail with ConnectionClosedError, not hang
+        with self.assertRaises(ConnectionClosedError):
+            await call_task

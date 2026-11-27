@@ -4,6 +4,7 @@ import asyncio
 from collections import defaultdict
 import inspect
 import random
+import traceback
 
 from uuid import uuid4
 
@@ -16,6 +17,12 @@ from carp.service import (
 )
 from carp.channel import Channel, ChannelError
 from carp.serializer import Serializer, Serializable
+from carp.host.rpc_errors import (
+    RemoteServiceError,
+    CallTimeoutError,
+    ConnectionClosedError,
+    SerializationError,
+)
 
 
 class RemoteExecutionError(Exception):
@@ -222,6 +229,9 @@ class Host:
                         to_close.append((host_id, remote_channel))
 
                 for host_id, remote_channel in to_close:
+                    # Fail pending calls BEFORE removing from hosts_remote,
+                    # so _fail_pending_calls_on_channel can match the channel.
+                    await self._fail_pending_calls_on_channel(remote_channel)
                     del self.hosts_remote[host_id]
                     for service_name in list(self.services_remote.keys()):
                         providers = self.services_remote[service_name]
@@ -256,6 +266,9 @@ class Host:
                         to_close.append((host_id, remote_channel))
                         remote_channel.status = Channel.CLOSED
                 for host_id, remote_channel in to_close:
+                    # Fail pending calls BEFORE removing from hosts_remote,
+                    # so _fail_pending_calls_on_channel can match the channel.
+                    await self._fail_pending_calls_on_channel(remote_channel)
                     del self.hosts_remote[host_id]
                     for service_name in list(self.services_remote.keys()):
                         providers = self.services_remote[service_name]
@@ -322,9 +335,32 @@ class Host:
 
         return service
 
+    async def _fail_pending_calls_on_channel(self, channel):
+        """
+        Reject every in-flight call that was routed through ``channel``.
+
+        Called when a transport disconnects so that callers are not
+        left waiting forever on a response that will never arrive.
+        """
+        for call_id, call_data in list(self.calls_active.items()):
+            if self.hosts_remote.get(call_data.host_id) is channel:
+                call_data.response = CallResponse(
+                    call_id=call_id,
+                    service_name=call_data.service_name,
+                    host_id=call_data.host_id,
+                    value=None,
+                    exception=ConnectionClosedError.__name__,
+                    error=ConnectionClosedError(
+                        f"Channel to {call_data.host_id} closed "
+                        f"before response for {call_data.service_name}"
+                    ),
+                )
+                call_data.event.set()
+
     async def call(
         self, service, args, kwargs, *,
-        response=True, response_queue=None, response_callback=None
+        response=True, response_queue=None, response_callback=None,
+        timeout=None,
     ):
         """
         Send a request to a remote service, waiting for a
@@ -340,10 +376,9 @@ class Host:
         )
         channel = self.hosts_remote.get(service.host_id)
         if not channel:
-            if service.host_id not in self.hosts_errored:
-                await self.emit("error", f"Service {service.name} host {service.host_id} disappeared")
-                self.hosts_errored.add(service.host_id)
-            return None
+            raise ConnectionClosedError(
+                f"Service {service.name} host {service.host_id} disappeared"
+            )
 
         if response:
             self.calls_active[call_data.call_id] = call_data
@@ -351,23 +386,40 @@ class Host:
         try:
             await channel.put(call_data.serialize())
         except Exception as e:
-            import traceback
-            tbinfo = traceback.format_exc()
-            await self.emit("exception", e, tbinfo)
-            exception = type(e).__name__
+            await self.emit("exception", e, traceback.format_exc())
+            if response:
+                self.calls_active.pop(call_data.call_id, None)
+            raise
 
         if response:
-            await call_data.event.wait()
-            del self.calls_active[call_data.call_id]
+            try:
+                await asyncio.wait_for(
+                    call_data.event.wait(), timeout=timeout
+                )
+            except asyncio.TimeoutError:
+                self.calls_active.pop(call_data.call_id, None)
+                raise CallTimeoutError(
+                    f"Call to {service.name} timed out "
+                    f"after {timeout}s",
+                    cause=asyncio.TimeoutError(),
+                )
+            finally:
+                self.calls_active.pop(call_data.call_id, None)
 
-            if call_data.response.exception:
-                raise RemoteExecutionError(call_data.response.exception)
+            response_obj = call_data.response
+            if response_obj is not None and response_obj.error:
+                raise response_obj.error
+            if response_obj is not None and response_obj.exception:
+                raise RemoteServiceError(response_obj.exception)
+
             if response_queue:
-                response_queue.put(call_data.response.value)
-            if response_callback:
-                response_callback(call_data.response.value)
+                response_queue.put(
+                    response_obj.value if response_obj is not None else None
+                )
+            if response_callback and response_obj is not None:
+                response_callback(response_obj.value)
 
-            return call_data.response.value
+            return response_obj.value if response_obj is not None else None
 
         if response_queue:
             response_queue.put(None)
@@ -413,6 +465,7 @@ class Host:
         """
         call_return = None
         exception = None
+        error = None
 
         if service.name != message.service_name:
             method_name = message.service_name.split(".", 1)[1]
@@ -435,10 +488,19 @@ class Host:
                 call_return = raw_return
 
         except Exception as e:
-            import traceback
             tbinfo = traceback.format_exc()
             await self.emit("exception", e, tbinfo)
             exception = type(e).__name__
+            # Preserve structured RpcError if the service raised one;
+            # otherwise wrap the exception in a RemoteServiceError.
+            if isinstance(e, RemoteServiceError):
+                error = e
+            else:
+                error = RemoteServiceError(
+                    str(e) or type(e).__name__,
+                    cause=e,
+                    tb=tbinfo,
+                )
 
         return CallResponse(
             call_id=message.call_id,
@@ -446,6 +508,7 @@ class Host:
             host_id=message.host_id,
             value=call_return,
             exception=exception,
+            error=error,
         )
 
     def on(self, event_name, handler, uninstall=False):

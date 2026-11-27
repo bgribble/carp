@@ -40,7 +40,7 @@ class ApiProxyObject:
             raise ApiMethodError(e)
 
         raise ValueError(
-            "Served class {served_class.__name__} has no method {name}"
+            f"Served class {served_cls.__name__} has no method {name}"
         )
 
 
@@ -97,10 +97,12 @@ class ApiMethod(Service):
         cls = self.class_service.served_cls
         method = getattr(cls, self.method_name)
         needs_response = getattr(method, "needs_response", True)
+        timeout = kwargs.pop("timeout", None)
         if self.is_remote:
             try:
                 rv = await self.host.call(
                     self, args, kwargs, response=needs_response,
+                    timeout=timeout,
                 )
             except Exception as e:
                 raise
@@ -142,10 +144,12 @@ class ApiNonInstanceMethod(Service):
         cls = self.class_service.served_cls
         method = getattr(cls, self.method_name)
         needs_response = getattr(method, "needs_response", True)
+        timeout = kwargs.pop("timeout", None)
 
         if self.is_remote:
             rv = await self.host.call(
                 self, args, kwargs, response=needs_response,
+                timeout=timeout,
             )
         else:
             rv = method(*args, **kwargs)

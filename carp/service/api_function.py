@@ -1,4 +1,6 @@
 
+import inspect
+
 from .service import Service
 
 def apifunc(func: callable) -> callable:
@@ -21,9 +23,14 @@ class ApiFunction(Service):
 
     async def __call__(self, *args, **kwargs):
         needs_response = getattr(self.func, "needs_response", True)
+        timeout = kwargs.pop("timeout", None)
 
         if self.is_remote:
-            rv = await self.host.call(self, args, kwargs, response=needs_response)
+            rv = await self.host.call(
+                self, args, kwargs, response=needs_response, timeout=timeout
+            )
         else:
-            rv = await self.func(*args, **kwargs)
+            rv = self.func(*args, **kwargs)
+            if inspect.isawaitable(rv):
+                rv = await rv
         return rv

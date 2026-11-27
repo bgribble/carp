@@ -36,7 +36,8 @@ class JsonSerializer(Serializer):
 
     def serialize(self, pyobj):
         if isinstance(pyobj, dict):
-            obj_dict = pyobj
+            # Copy to avoid mutating the caller's dict
+            obj_dict = dict(pyobj)
             obj_dict['__type__'] = type(pyobj).__name__
         elif hasattr(pyobj, 'to_dict'):
             obj_dict = pyobj.to_dict()
