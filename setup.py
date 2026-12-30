@@ -11,7 +11,7 @@ setup(
     author="Bill Gribble",
     author_email="grib@billgribble.com",
     url="https://github.com/bgribble/carp",
-    download_url="https://github.com/bgribble/carp/archive/refs/tags/v0.1.0.tar.gz",
+    download_url=f"https://github.com/bgribble/carp/archive/refs/tags/v{VERSION}.tar.gz",
     keywords=["rpc", "protobuf", "json"],
     install_requires=[
         "protobuf",
